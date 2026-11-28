@@ -54,15 +54,12 @@ FINAL_SELECT_ID = 9800
 TEXT_READ_ID = 9985  # the text read-out before the drafts
 CHECK_ID = 9950
 CRITIQUE_ID = 9400
-COUNT_CRITIQUE_ID = 9460  # soft objects: a second draft critique that also checks counts; its notes take the ids after it
 # soft and organic objects (upholstery, fabric, fur, foliage, fruit, cream): many such words in the draft critique mark the prompt
 SOFT_WORDS = re.compile(r"\b(upholster\w*|velvet\w*|fabric\w*|cushion\w*|tuft\w*|leather\w*|pillow\w*|plush\w*|fur\b|furry|fuzz\w*|fluff\w*"
                         r"|bristle\w*|fleece|felt\b|wool\w*|knit\w*|leaf|leaves|foliage|rosette|petal\w*|succulent\w*|stem\b|soil\b"
                         r"|berr(?:y|ies)|strawberr\w*|blueberr\w*|fruit\w*|cream\w*|frosting|mousse|cake|sponge\w*)")
 SOFT_MIN = 20
 JUDGE_DRAW = 0.7
-TINY_EDIT = 0.03  # a child within 3% of the parent's length is a tiny edit
-SHRINK_EDIT = 0.10  # a child more than 10% shorter is a shrink
 GATE_MATCH_W = 1.0  # weight of the pixel photo-match lift in the gate (penalty points per match unit)
 GATE_T = 0.0  # with a photo-match, the child stays if gap + GATE_MATCH_W * lift >= -GATE_T
 CHECK_SEVERITY = 5
@@ -559,6 +556,7 @@ class StagePlan:
     merge_others: int = 2
     merge_rounds: int = 1
     render_cap: int = 0
+    merge_stack: bool = False  # the draft merge in two draws and a merge of the two (merged_stack)
 
 
 @dataclass
@@ -677,8 +675,7 @@ class Pipeline:
             return winner
         return self.select(pool, [child, winner], {winner.name}, 1, CHECK_ID + 20)[0]
 
-    def merged_pick(self, pool: ThreadPoolExecutor, drafts: list[Candidate], picked: Candidate, offset: int = 0,
-                    counted: bool = False) -> Candidate:
+    def merged_pick(self, pool: ThreadPoolExecutor, drafts: list[Candidate], picked: Candidate, offset: int = 0) -> Candidate:
         if len(drafts) < 2:
             return picked
         labels = [chr(65 + i) for i in range(len(drafts))]
@@ -688,26 +685,23 @@ class Pipeline:
         for label, draft in by.items():
             content += [{"type": "input_text", "text": f"CANDIDATE {label} FRONT VIEWS:"}, image(draft.front),
                         {"type": "input_text", "text": f"CANDIDATE {label} GRID:"}, image(draft.sides)]
-        content.append({"type": "input_text", "text": prompts.CRITIQUE_USER_COUNTS if counted else prompts.CRITIQUE_USER})
-        first = COUNT_CRITIQUE_ID if counted else CRITIQUE_ID + offset
-        reply = self.run_stage(pool, [Call(first, SOL, prompts.CRITIQUE_SYSTEM, content, "high", 16384,
+        content.append({"type": "input_text", "text": prompts.CRITIQUE_USER})
+        reply = self.run_stage(pool, [Call(CRITIQUE_ID + offset, SOL, prompts.CRITIQUE_SYSTEM, content, "high", 16384,
                                            text=prompts.critique_schema(labels))])[0]
         try:
             critique = json.loads(reply.output_text) if reply is not None else None
             notes = {entry["label"]: entry for entry in critique["candidates"] if entry.get("label") in by}
             base = critique["base"] if critique.get("base") in by else labels[drafts.index(picked)]
         except (ValueError, TypeError, KeyError, AttributeError):
-            return picked
-        if not offset and not counted:
+            return self.drafts_kept(pool, drafts, self.plan)[0] if self.plan.draft_keep == 1 else picked
+        if not offset:
             try:
                 self.soft = len(SOFT_WORDS.findall(reply.output_text.lower())) >= SOFT_MIN
-            except Exception:  # noqa: BLE001  the count reads the reply only; on any failure the merge goes on as before
+            except Exception:  # noqa: BLE001  the count reads the reply only; on any failure the history stays on
                 self.soft = False
-            if self.soft:  # a second critique that also checks counts, its own notes, and the merge in two draws
-                return self.merged_pick(pool, drafts, picked, counted=True)
         others = sorted((label for label in labels if label != base),
                         key=lambda label: -len(notes.get(label, {}).get("strengths", [])))[:self.plan.merge_others]
-        notes.update(self.draft_notes_each(pool, by, [base, *others], first, counted))
+        notes.update(self.draft_notes_each(pool, by, [base, *others], offset))
 
         def block(label: str, role: str) -> str:
             note = notes.get(label, {})
@@ -723,14 +717,14 @@ class Pipeline:
                       {"type": "input_text", "text": f"{role} MODULE (candidate {label}) GRID:"}, image(by[label].sides)]
         call = Call(CRITIQUE_ID + 10 + offset, model, self.instructions,
                     [{"type": "input_text", "text": text}, self.target, *self.closeup, *views], effort, cap)
-        if counted:
-            return self.merged_stack(pool, call, picked)
+        if self.plan.merge_stack and not offset:
+            return self.merged_stack(pool, call, by[base])
         merged = self.modules(pool, [call], ["dm" if not offset else f"dm{offset // 20 + 1}"])[0]
-        return merged if merged is not None else picked
+        return merged if merged is not None else by[base]
 
     def merged_stack(self, pool: ThreadPoolExecutor, call: Call, picked: Candidate) -> Candidate:
-        """The draft merge in two independent draws, a critique of the two merges, and one merge of them shown their code,
-        notes and renders. Falls back to one draw, then to the pick."""
+        """Stack2: the draft merge in two independent draws; a Sol-high critique of the two merges and one merge of them,
+        shown their code, notes and renders. Falls back to one draw, then to the pick."""
         twin = Call(CRITIQUE_ID + 15, call.model, call.instructions, list(call.content), call.effort, call.max_output_tokens)
         a, b = self.modules(pool, [call, twin], ["dm", "dmb"])
         if a is None or b is None:
@@ -741,7 +735,7 @@ class Pipeline:
         for label, d in pair.items():
             content += [{"type": "input_text", "text": f"CANDIDATE {label} FRONT VIEWS:"}, image(d.front),
                         {"type": "input_text", "text": f"CANDIDATE {label} GRID:"}, image(d.sides)]
-        content.append({"type": "input_text", "text": prompts.CRITIQUE_USER_COUNTS})
+        content.append({"type": "input_text", "text": prompts.CRITIQUE_USER})
         reply = self.run_stage(pool, [Call(CRITIQUE_ID + 40, SOL, prompts.CRITIQUE_SYSTEM, content, "high", 16384,
                                            text=prompts.critique_schema(list(pair)))])[0]
         try:
@@ -810,14 +804,13 @@ class Pipeline:
             rest[i] = replace(rest[i], rewrites=((SOL, kind),))
         return rest
 
-    def draft_notes_each(self, pool: ThreadPoolExecutor, by: dict[str, Candidate], chosen: list[str], first: int,
-                         counted: bool = False) -> dict[str, dict]:
+    def draft_notes_each(self, pool: ThreadPoolExecutor, by: dict[str, Candidate], chosen: list[str], offset: int) -> dict[str, dict]:
         image = lambda b: {"type": "input_image", "image_url": data_url(b), "detail": "high"}
-        calls = [Call(first + 1 + k, SOL, prompts.DRAFT_NOTES_SYSTEM,
+        calls = [Call(CRITIQUE_ID + offset + 1 + k, SOL, prompts.DRAFT_NOTES_SYSTEM,
                       [{"type": "input_text", "text": "TARGET:"}, self.target, *self.closeup,
                        {"type": "input_text", "text": "CANDIDATE FRONT VIEWS:"}, image(by[label].front),
                        {"type": "input_text", "text": "CANDIDATE GRID:"}, image(by[label].sides),
-                       {"type": "input_text", "text": prompts.DRAFT_NOTES_USER_COUNTS if counted else prompts.DRAFT_NOTES_USER}],
+                       {"type": "input_text", "text": prompts.DRAFT_NOTES_USER}],
                       "medium", SELECT_MAX_OUTPUT, text=prompts.DRAFT_NOTES_SCHEMA)
                  for k, label in enumerate(chosen)]
         found = {}
@@ -834,10 +827,8 @@ class Pipeline:
         if len(parent.shots) < 4 or len(child.shots) < 4:
             return False
         image = lambda b: {"type": "input_image", "image_url": data_url(b), "detail": "high"}
-        view, where = ((3, "the front, from slightly above"), (2, "the front, from slightly below"),
-                       (1, "slightly right of the front"))[index % 3]  # the second ask rotates over the views the first never reads
         asks = ((parent.shots[0], child.shots[0], "slightly left of the front", True),
-                (child.shots[view], parent.shots[view], where, False))
+                (child.shots[3], parent.shots[3], "the front, from slightly above", False))  # the judge's above view, not right
         calls = [Call(request_id + offset, SOL, prompts.JUDGE_SYSTEM, [
             {"type": "input_text", "text": "Reference image (target object):"}, self.target,
             {"type": "input_text", "text": "3D model 1:"}, image(first),
@@ -860,14 +851,7 @@ class Pipeline:
             kept = sum(gaps) / len(gaps) >= -JUDGE_DRAW  # no photo-match available: the plain rule
         else:
             lift = self._gate_match(child) - self._gate_match(parent)  # the free pixel photo-match score, no calls
-            score = sum(gaps) / len(gaps) + GATE_MATCH_W * lift
-            ratio = len(child.raw) / max(1, len(parent.raw))
-            if ratio < 1 - SHRINK_EDIT:
-                kept = score >= 1.0  # a child that drops much of the module must be clearly better
-            elif abs(ratio - 1) <= TINY_EDIT:
-                kept = score >= -JUDGE_DRAW  # tiny edits the gate cannot see: keep unless clearly worse
-            else:
-                kept = score >= -GATE_T
+            kept = sum(gaps) / len(gaps) + GATE_MATCH_W * lift >= -GATE_T
         self.gate_notes = gate_notes(notes, kept)
         return kept
 
@@ -1133,7 +1117,10 @@ class Pipeline:
                 return fallback_module(self.image)
             self.best_so_far = survivors[0].source
             drafts = survivors
-            survivors = self.drafts_kept(pool, survivors, plan)
+            if plan.draft_keep == 1 and len(drafts) > 1:
+                survivors = [drafts[0]]  # the critique picks the merge base; the select is only run if the critique fails
+            else:
+                survivors = self.drafts_kept(pool, survivors, plan)
             survivors = [self.merged_pick(pool, drafts, survivors[0]), *survivors[1:]]
             for round_index in range(1, plan.merge_rounds):
                 merged = survivors[0]
@@ -1213,7 +1200,7 @@ class Pipeline:
             focus = step.focus[position % len(step.focus)] if step.focus else ""
             for number, (model, effort) in enumerate(step.rewrites):
                 request_id = REWRITE_BASE * (index + 1) + 10 * position + number
-                extra = (self.gate_notes if "gate" in step.info else "") + step.nudge  # notes, then the step's own line
+                extra = (self.gate_notes if "gate" in step.info else "") + step.nudge + ("" if self.soft else round_history(self.history))  # round history, off on soft prompts
                 call = self.rewrite_call(request_id, model, effort, parent, focus, extra, step.patch)
                 if step.fallback and not self.fits(call):
                     call = self.rewrite_call(request_id, *step.fallback, parent, focus, extra, step.patch)
@@ -1274,6 +1261,18 @@ def judge_shots(front: bytes) -> list[bytes]:
         image.crop((x, y, x + width // 2, y + height // 2)).save(buffer, "PNG")
         shots.append(buffer.getvalue())
     return shots
+
+
+def round_history(history: list[tuple[int, str, bool]], last: int = 4) -> str:
+    """The last rounds' own explanations and whether the judge kept them, so a rejected change is not repeated."""
+    lines = []
+    for index, notes, kept in history[-last:]:
+        text = " ".join(str(notes or "").split())[:280] or "(no explanation)"
+        lines.append(f"- round {index + 1}: {text} -> {'KEPT by the judge' if kept else 'REJECTED by the judge (the module went back to the version before it)'}")
+    if not lines:
+        return ""
+    return ("\n\nEarlier rounds, most recent last:\n" + "\n".join(lines)
+            + "\nDo not repeat a rejected change the same way; if that part still needs work, change it another way.")
 
 
 def gate_notes(asks: list[tuple[str, bool, str]], kept_child: bool) -> str:
